@@ -5,7 +5,7 @@ Features:
 - Master password gate (stored as salted PBKDF2 hash)
 - Add, list (masked), search, edit, delete entries
 - Basic password generator
-- File-based storage using JSON
+- File-based storage using JSON with XOR+PBKDF2-derived key (illustrative encryption)
 
 This script leans on core Python topics from the syllabus: control flow, 
 functions with default/keyword args, lists/dicts, file handling, exception 
@@ -24,6 +24,32 @@ from datetime import datetime
 
 VAULT_FILE = os.path.join(os.path.dirname(__file__), "second_vault.json")
 DEFAULT_ITERATIONS = 200_000
+
+
+def derive_key(master_password: str, salt: bytes, iterations: int = DEFAULT_ITERATIONS) -> bytes:
+    """Derive a key using PBKDF2-HMAC-SHA256."""
+    return hashlib.pbkdf2_hmac("sha256", master_password.encode("utf-8"), salt, iterations)
+
+
+def xor_bytes(data: bytes, key: bytes) -> bytes:
+    """Simple XOR with repeating key bytes (illustrative symmetric step)."""
+    if not key:
+        raise ValueError("Key cannot be empty")
+    key_len = len(key)
+    return bytes(b ^ key[i % key_len] for i, b in enumerate(data))
+
+
+def encrypt_entries(entries, key: bytes) -> str:
+    raw = json.dumps(entries, ensure_ascii=False).encode("utf-8")
+    return xor_bytes(raw, key).hex()
+
+
+def decrypt_entries(hex_data: str, key: bytes):
+    if not hex_data:
+        return []
+    raw = bytes.fromhex(hex_data)
+    plain = xor_bytes(raw, key)
+    return json.loads(plain.decode("utf-8"))
 
 
 def mask_password(pw: str, show_last: int = 0) -> str:
@@ -85,12 +111,13 @@ def input_non_empty(prompt: str) -> str:
 class PasswordManager:
     def __init__(self, path: str):
         self.path = path
+        self.master_key = b""
         self.vault = self._load_or_init_vault()
-        self.entries = self.vault.get("entries", [])
+        self.entries = self._load_entries_from_vault()
 
     # ---------- Master password helpers ----------
     def _hash_master(self, password: str, salt: bytes, iterations: int) -> bytes:
-        return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+        return derive_key(password, salt, iterations)
 
     def _create_master(self):
         while True:
@@ -109,13 +136,14 @@ class PasswordManager:
         master = self._create_master()
         salt = os.urandom(16)
         iterations = DEFAULT_ITERATIONS
-        master_hash = self._hash_master(master, salt, iterations).hex()
+        self.master_key = derive_key(master, salt, iterations)
+        master_hash = self.master_key.hex()
         return {
-            "version": 1,
+            "version": 2,
             "salt": salt.hex(),
             "iterations": iterations,
             "master_hash": master_hash,
-            "entries": [],
+            "data": encrypt_entries([], self.master_key),
         }
 
     def _load_or_init_vault(self) -> dict:
@@ -145,10 +173,11 @@ class PasswordManager:
 
         for attempt in range(1, 6):
             master = getpass("Enter master password: ")
-            candidate = self._hash_master(master, salt, iterations).hex()
+            derived = self._hash_master(master, salt, iterations)
+            candidate = derived.hex()
             if candidate == vault.get("master_hash", ""):
                 print("Unlocked.")
-                vault.setdefault("entries", [])
+                self.master_key = derived
                 return vault
             print(f"Incorrect password (attempt {attempt}/5).")
         print("Too many failed attempts.")
@@ -163,8 +192,23 @@ class PasswordManager:
             print(f"Failed to save vault: {exc}")
             return False
 
+    def _load_entries_from_vault(self):
+        # Version 2 encrypted data
+        if "data" in self.vault:
+            try:
+                return decrypt_entries(self.vault.get("data", ""), self.master_key)
+            except Exception:
+                print("Could not decrypt entries; starting empty.")
+                return []
+        # Fallback for legacy plain entries
+        return self.vault.get("entries", [])
+
     def save(self):
-        self.vault["entries"] = self.entries
+        if not self.master_key:
+            print("Cannot save: master key missing.")
+            return
+        self.vault["data"] = encrypt_entries(self.entries, self.master_key)
+        self.vault.pop("entries", None)
         if self._write_vault(self.vault):
             print("Saved.")
 
